@@ -119,12 +119,13 @@ public final class JmsEventObserver {
         if (!enabled) {
             return;
         }
+        // The check and the transition hold the same lock as connectionFailed(), so a failure reported during start
+        // is either seen here or recorded after the link went up, which then takes it down again
         synchronized (this) {
-            if (failedBeforeUp) {
-                return;
+            if (!failedBeforeUp) {
+                linkState(true);
             }
         }
-        linkState(true);
     }
 
     /**
@@ -326,8 +327,8 @@ public final class JmsEventObserver {
             if (linkState == LinkState.NEW) {
                 failedBeforeUp = true;
             }
+            linkState(false);
         }
-        linkState(false);
     }
 
     /**

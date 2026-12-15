@@ -475,6 +475,34 @@ public class JmsObservabilityTest {
     }
 
     @Test
+    public void testFailureRacingStartNeverLeavesTheLinkUp() throws Exception {
+        // Whichever of start() and the provider's failure callback runs first, a failed connection ends down
+        for (int round = 0; round < 2000; round++) {
+            JmsEventObserver connection = new JmsEventObserver(true, URL);
+            java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(2);
+            Thread starter = Thread.ofPlatform().start(() -> {
+                await(barrier);
+                connection.started();
+            });
+            Thread failure = Thread.ofPlatform().start(() -> {
+                await(barrier);
+                connection.connectionFailed();
+            });
+            starter.join();
+            failure.join();
+            Assert.assertFalse(connection.isUp(), "A connection that failed during start is up in round " + round);
+        }
+    }
+
+    private static void await(java.util.concurrent.CyclicBarrier barrier) {
+        try {
+            barrier.await();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
     public void testClosedLinkStaysClosed() {
         JmsEventObserver connection = new JmsEventObserver(true, URL);
         connection.started();
