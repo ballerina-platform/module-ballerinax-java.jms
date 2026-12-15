@@ -21,4 +21,6 @@ module io.ballerina.stdlib.java.jms {
     requires org.slf4j;
     requires java.naming;
     requires javax.jms.api;
+    // Provided by the Ballerina runtime, which bundles the OpenTelemetry API
+    requires static io.opentelemetry.api;
 }

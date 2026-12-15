@@ -1,0 +1,6 @@
+# Observability is on for the whole test run: metrics stay in memory and spans go to the mock tracer
+[ballerina.observe]
+metricsEnabled = true
+metricsReporter = "none"
+tracingEnabled = true
+tracingProvider = "mock"

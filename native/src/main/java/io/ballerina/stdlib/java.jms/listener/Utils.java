@@ -21,6 +21,10 @@ package io.ballerina.stdlib.java.jms.listener;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.Runtime;
 import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.stdlib.java.jms.JmsSession;
+import io.ballerina.stdlib.java.jms.observability.JmsConsumerScope;
+import io.ballerina.stdlib.java.jms.observability.JmsObservabilityConstants;
+import io.ballerina.stdlib.java.jms.observability.JmsSessionObserver;
 
 import javax.jms.JMSException;
 import javax.jms.MessageConsumer;
@@ -42,8 +46,11 @@ public class Utils {
         MessageConsumer nativeConsumer = (MessageConsumer) consumer.getNativeData(NATIVE_CONSUMER);
         Session nativeSession = (Session) consumer.getNativeData(NATIVE_SESSION);
         Runtime bRuntime = environment.getRuntime();
+        JmsConsumerScope scope = JmsConsumerScope.of(consumer)
+                .forHandler(JmsObservabilityConstants.HANDLER_ON_MESSAGE);
         try {
-            nativeConsumer.setMessageListener(new ListenerImpl(serviceObject, bRuntime, nativeSession));
+            nativeConsumer.setMessageListener(new ListenerImpl(serviceObject, bRuntime, nativeSession,
+                    JmsSessionObserver.of(consumer), scope));
         } catch (JMSException e) {
             return createError(JMS_ERROR,
                     String.format("Error occurred while setting the message listener: %s", e.getMessage()), e);
@@ -51,26 +58,13 @@ public class Utils {
         return null;
     }
 
-    public static Object commit(BObject caller) {
+    public static Object commit(Environment env, BObject caller) {
         Session nativeSession = (Session) caller.getNativeData(NATIVE_SESSION);
-        try {
-            nativeSession.commit();
-        } catch (JMSException exception) {
-            return createError(JMS_ERROR,
-                    String.format("Error while committing the JMS transaction: %s", exception.getMessage()), exception);
-        }
-        return null;
+        return JmsSession.commit(env, nativeSession, JmsSessionObserver.of(caller));
     }
 
-    public static Object rollback(BObject caller) {
+    public static Object rollback(Environment env, BObject caller) {
         Session nativeSession = (Session) caller.getNativeData(NATIVE_SESSION);
-        try {
-            nativeSession.rollback();
-        } catch (JMSException exception) {
-            return createError(JMS_ERROR,
-                    String.format("Error while rolling back the JMS transaction: %s", exception.getMessage()),
-                    exception);
-        }
-        return null;
+        return JmsSession.rollback(env, nativeSession, JmsSessionObserver.of(caller));
     }
 }

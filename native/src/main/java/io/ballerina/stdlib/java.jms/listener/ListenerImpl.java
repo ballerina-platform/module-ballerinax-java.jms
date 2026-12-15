@@ -28,14 +28,22 @@ import io.ballerina.runtime.api.types.Type;
 import io.ballerina.runtime.api.types.TypeTags;
 import io.ballerina.runtime.api.utils.TypeUtils;
 import io.ballerina.runtime.api.values.BError;
+import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.runtime.observability.ObservabilityConstants;
+import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.stdlib.java.jms.BallerinaJmsException;
 import io.ballerina.stdlib.java.jms.Constants;
 import io.ballerina.stdlib.java.jms.ModuleUtils;
 import io.ballerina.stdlib.java.jms.Util;
+import io.ballerina.stdlib.java.jms.observability.JmsConsumerScope;
+import io.ballerina.stdlib.java.jms.observability.JmsEventObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsSessionObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsTracingUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
 
@@ -58,25 +66,40 @@ public class ListenerImpl implements MessageListener {
     private final BObject consumerService;
     private final Runtime ballerinaRuntime;
     private final Session session;
+    private final JmsSessionObserver observer;
+    private final JmsConsumerScope scope;
 
     public ListenerImpl(BObject consumerService, Runtime ballerinaRuntime, Session session) {
+        this(consumerService, ballerinaRuntime, session, JmsSessionObserver.of((BObject) null),
+                new JmsConsumerScope(null, null, SERVICE_RESOURCE_ON_MESSAGE));
+    }
+
+    public ListenerImpl(BObject consumerService, Runtime ballerinaRuntime, Session session,
+                        JmsSessionObserver observer, JmsConsumerScope scope) {
         this.consumerService = consumerService;
         this.ballerinaRuntime = ballerinaRuntime;
         this.session = session;
+        this.observer = observer;
+        this.scope = scope;
     }
 
     @Override
     public void onMessage(Message message) {
+        // Each delivery runs on a new virtual thread, so the runtime takes the observer context of every handler
+        // run from its strand properties, not only the first one's
         Thread.startVirtualThread(() -> {
             try {
                 ObjectType serviceType = (ObjectType) TypeUtils.getReferredType(TypeUtils.getType(consumerService));
                 boolean isConcurrentSafe = serviceType.isIsolated() &&
                         serviceType.isIsolated(SERVICE_RESOURCE_ON_MESSAGE);
-                Object[] params = methodParameters(serviceType, message);
-                StrandMetadata metadata = new StrandMetadata(isConcurrentSafe,
-                        getProperties(SERVICE_RESOURCE_ON_MESSAGE));
+                HandlerCall call = bind(serviceType, message);
+                Map<String, Object> properties = getProperties(SERVICE_RESOURCE_ON_MESSAGE);
+                if (call.observerContext() != null) {
+                    properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, call.observerContext());
+                }
+                StrandMetadata metadata = new StrandMetadata(isConcurrentSafe, properties);
                 Object result = ballerinaRuntime.callMethod(consumerService, SERVICE_RESOURCE_ON_MESSAGE,
-                        metadata, params);
+                        metadata, call.params());
                 Util.notifySuccess(result);
             } catch (JMSException | BallerinaJmsException e) {
                 LOGGER.error("Unexpected error occurred while async message processing", e);
@@ -84,6 +107,35 @@ public class ListenerImpl implements MessageListener {
                 Util.notifyFailure(bError);
             }
         });
+    }
+
+    // Builds the handler arguments and records the delivery, whether or not the message binds
+    private HandlerCall bind(ObjectType serviceType, Message message) throws JMSException, BallerinaJmsException {
+        long size = JmsEventObserver.sizeOf(message);
+        long startNanos = System.nanoTime();
+        Object[] params;
+        try {
+            params = methodParameters(serviceType, message);
+        } catch (JMSException | BallerinaJmsException | RuntimeException e) {
+            observer.bound(scope, startNanos, e);
+            observer.delivered(scope, size, false, null);
+            throw e;
+        }
+        observer.bound(scope, startNanos, null);
+        ObserverContext handlerContext = JmsTracingUtil.createHandlerContext(observer.connection(), scope, message,
+                size);
+        observer.delivered(scope, size, true,
+                JmsTracingUtil.handlerLink(handlerContext, message, scope.destination()));
+        return new HandlerCall(params, handlerContext);
+    }
+
+    /**
+     * The arguments of a handler run, and the observer context the runtime starts its span from.
+     *
+     * @param params          the handler arguments
+     * @param observerContext the observer context of the handler run, or {@code null}
+     */
+    private record HandlerCall(Object[] params, ObserverContext observerContext) {
     }
 
     private Object[] methodParameters(ObjectType serviceType, Message message)
@@ -103,7 +155,9 @@ public class ListenerImpl implements MessageListener {
                         args[idx++] = getCaller();
                         break;
                     case TypeTags.RECORD_TYPE_TAG:
-                        args[idx++] = getBallerinaMessage(message);
+                        BMap<?, ?> ballerinaMessage = getBallerinaMessage(message);
+                        observer.shareWith(ballerinaMessage);
+                        args[idx++] = ballerinaMessage;
                         break;
                     default:
                         throw new BallerinaJmsException(
@@ -118,6 +172,7 @@ public class ListenerImpl implements MessageListener {
     private BObject getCaller() {
         BObject caller = ValueCreator.createObjectValue(ModuleUtils.getModule(), Constants.CALLER);
         caller.addNativeData(NATIVE_SESSION, session);
+        observer.shareWith(caller);
         return caller;
     }
 }

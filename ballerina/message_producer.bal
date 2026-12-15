@@ -39,10 +39,10 @@ public isolated client class MessageProducer {
     # + return - A `jms:Error` if there is an error or else `()`
     isolated remote function send(Message message) returns Error? {
         handle jmsMessage = check getJmsMessage(self.session, message);
-        return self.externSend(jmsMessage);
+        return self.externSend(jmsMessage, message);
     }
 
-    isolated function externSend(handle message) returns Error? = @java:Method {
+    isolated function externSend(handle message, Message balMessage) returns Error? = @java:Method {
         name: "send",
         'class: "io.ballerina.stdlib.java.jms.producer.Actions"
     } external;
@@ -57,10 +57,10 @@ public isolated client class MessageProducer {
     # + return - A `jms:Error` if there is an error or else `()`
     isolated remote function sendTo(Destination destination, Message message) returns Error? {
         handle jmsMessage = check getJmsMessage(self.session, message);
-        return self.externSendTo(self.session, destination, jmsMessage);
+        return self.externSendTo(self.session, destination, jmsMessage, message);
     }
 
-    isolated function externSendTo(Session session, Destination destination, handle message) 
+    isolated function externSendTo(Session session, Destination destination, handle message, Message balMessage)
         returns Error? = @java:Method {
         name: "sendTo",
         'class: "io.ballerina.stdlib.java.jms.producer.Actions"

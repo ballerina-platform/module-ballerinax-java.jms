@@ -18,6 +18,8 @@
 
 package io.ballerina.stdlib.java.jms;
 
+import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.stdlib.java.jms.observability.JmsEventObserver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,8 +32,20 @@ import javax.jms.JMSException;
 public class LoggingExceptionListener implements ExceptionListener {
     private static final Logger LOGGER = LoggerFactory.getLogger(LoggingExceptionListener.class);
 
+    // The Ballerina connection, whose observer records the connection going down
+    private final BObject connection;
+
+    public LoggingExceptionListener() {
+        this(null);
+    }
+
+    public LoggingExceptionListener(BObject connection) {
+        this.connection = connection;
+    }
+
     @Override
     public void onException(JMSException connectionException) {
         LOGGER.error("Connection exception received.", connectionException);
+        JmsEventObserver.of(connection).connectionFailed();
     }
 }

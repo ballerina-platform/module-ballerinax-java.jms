@@ -18,10 +18,13 @@
 
 package io.ballerina.stdlib.java.jms;
 
+import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.stdlib.java.jms.observability.JmsEventObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsObservabilityConstants;
 
 import java.util.HashMap;
 import java.util.Iterator;
@@ -66,9 +69,10 @@ public class JmsConnection {
             if (jmsConnection.getClientID() == null) {
                 jmsConnection.setClientID(UUID.randomUUID().toString());
             }
-            jmsConnection.setExceptionListener(new LoggingExceptionListener());
+            jmsConnection.setExceptionListener(new LoggingExceptionListener(connection));
             jmsConnection.start();
             connection.addNativeData(NATIVE_CONNECTION, jmsConnection);
+            JmsEventObserver.attach(connection, connectionConfig.getStringValue(PROVIDER_URL).getValue());
         } catch (BallerinaJmsException e) {
             return createError(JMS_ERROR, e.getMessage(), e);
         } catch (JMSException e) {
@@ -172,11 +176,16 @@ public class JmsConnection {
      * @param connection Ballerina connection object
      * @return A Ballerina `jms:Error` if the JMS provider fails to start message delivery due to some internal error
      */
-    public static Object start(BObject connection) {
+    public static Object start(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
+        JmsEventObserver observer = JmsEventObserver.of(connection);
+        observer.confirmType();
+        observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeConnection.start();
+            observer.linkState(true);
         } catch (JMSException exception) {
+            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error occurred while starting the connection: %s", exception.getMessage()),
                     exception);
@@ -200,11 +209,16 @@ public class JmsConnection {
      *          that an exception is thrown in this case)
      *         </ul>
      */
-    public static Object stop(BObject connection) {
+    public static Object stop(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
+        JmsEventObserver observer = JmsEventObserver.of(connection);
+        observer.confirmType();
+        observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
+            // A stopped connection holds deliveries but stays connected, so the link stays up
             nativeConnection.stop();
         } catch (JMSException exception) {
+            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error occurred while stopping the connection: %s", exception.getMessage()),
                     exception);
@@ -220,15 +234,30 @@ public class JmsConnection {
      *                  connection due to some internal error. For example, a failure to release resources or
      *                  to close a socket connection can cause this exception to be thrown.
      */
-    public static Object close(BObject connection) {
+    public static Object close(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
+        JmsEventObserver observer = JmsEventObserver.of(connection);
+        observer.confirmType();
+        observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeConnection.close();
+            observer.closed();
         } catch (JMSException exception) {
+            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error occurred while closing the connection: %s", exception.getMessage()),
                     exception);
         }
         return null;
+    }
+
+    /**
+     * Marks a connection as the one a listener created, so its metrics carry {@code type=listener}. Called by the
+     * listener right after it creates the connection.
+     *
+     * @param connection Ballerina connection object
+     */
+    public static void markAsListener(BObject connection) {
+        JmsEventObserver.of(connection).markListener();
     }
 }

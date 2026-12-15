@@ -56,6 +56,7 @@ public isolated class Listener {
     # + return - The relevant JMS consumer or a `jms:Error` if there is any error
     public isolated function init(*MessageListenerConfigurations listenerConfig) returns Error? {
         Connection connection = check new (listenerConfig.connectionConfig);
+        markAsListener(connection);
         Session session = check connection->createSession(listenerConfig.acknowledgementMode);
         self.consumer = check new(session, listenerConfig.consumerOptions);
     }
@@ -110,6 +111,10 @@ public isolated class Listener {
         return self.consumer->close();
     }
 }
+
+isolated function markAsListener(Connection connection) = @java:Method {
+    'class: "io.ballerina.stdlib.java.jms.JmsConnection"
+} external;
 
 isolated function setMessageListener(MessageConsumer consumer, Service 'service) returns Error? = @java:Method {
     'class: "io.ballerina.stdlib.java.jms.listener.Utils"

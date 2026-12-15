@@ -24,8 +24,15 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.stdlib.java.jms.BallerinaJmsException;
 import io.ballerina.stdlib.java.jms.Util;
+import io.ballerina.stdlib.java.jms.observability.JmsConsumerScope;
+import io.ballerina.stdlib.java.jms.observability.JmsDestination;
+import io.ballerina.stdlib.java.jms.observability.JmsEventObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsObservabilityConstants;
+import io.ballerina.stdlib.java.jms.observability.JmsSessionObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsTracingUtil;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -76,6 +83,8 @@ public class Actions {
             MessageConsumer jmsConsumer = createConsumer(nativeSession, consumerOptions);
             consumer.addNativeData(NATIVE_CONSUMER, jmsConsumer);
             consumer.addNativeData(NATIVE_SESSION, nativeSession);
+            JmsSessionObserver.of(session).shareWith(consumer);
+            consumerScope(consumerOptions).attachTo(consumer);
         } catch (BallerinaJmsException exception) {
             return createError(JMS_ERROR, exception.getMessage(), exception);
         } catch (JMSException exception) {
@@ -84,6 +93,16 @@ public class Actions {
                             exception.getMessage()), exception);
         }
         return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static JmsConsumerScope consumerScope(BMap<BString, Object> consumerOptions) {
+        BMap<BString, Object> destination = (BMap<BString, Object>) consumerOptions.getMapValue(DESTINATION);
+        String consumerType = consumerOptions.getStringValue(CONSUMER_TYPE).getValue();
+        // The subscription of a durable or shared consumer is what a consumer group is to a log
+        String consumerGroup = DEFAULT.equals(consumerType) ? JmsObservabilityConstants.NONE
+                : getOptionalStringProperty(consumerOptions, SUBSCRIBER_NAME).orElse(JmsObservabilityConstants.NONE);
+        return new JmsConsumerScope(JmsDestination.of(destination), consumerGroup, JmsObservabilityConstants.NONE);
     }
 
     private static MessageConsumer createConsumer(Session session, BMap<BString, Object> consumerOptions)
@@ -126,31 +145,7 @@ public class Actions {
      */
     public static Object receive(Environment env, BObject consumer, long timeout) {
         MessageConsumer nativeConsumer = (MessageConsumer) consumer.getNativeData(NATIVE_CONSUMER);
-        CompletableFuture<Object> balFuture = new CompletableFuture<>();
-        Thread.startVirtualThread(() -> {
-            try {
-                Message message = nativeConsumer.receive(timeout);
-                if (Objects.isNull(message)) {
-                    balFuture.complete(null);
-                } else {
-                    BMap<BString, Object> ballerinaMsg = getBallerinaMessage(message);
-                    balFuture.complete(ballerinaMsg);
-                }
-            } catch (JMSException exception) {
-                BError bError = createError(JMS_ERROR,
-                        String.format("Error occurred while receiving messages: %s", exception.getMessage()),
-                        exception);
-                balFuture.complete(bError);
-            } catch (BallerinaJmsException exception) {
-                balFuture.complete(createError(JMS_ERROR, exception.getMessage(), exception));
-            } catch (Exception exception) {
-                BError bError = createError(JMS_ERROR,
-                        String.format("Unknown error occurred while processing the received messages: %s",
-                                exception.getMessage()), exception);
-                balFuture.complete(bError);
-            }
-        });
-        return Util.getResult(balFuture);
+        return receive(env, consumer, () -> nativeConsumer.receive(timeout));
     }
 
     /**
@@ -163,17 +158,26 @@ public class Actions {
      */
     public static Object receiveNoWait(Environment env, BObject consumer) {
         MessageConsumer nativeConsumer = (MessageConsumer) consumer.getNativeData(NATIVE_CONSUMER);
+        return receive(env, consumer, nativeConsumer::receiveNoWait);
+    }
+
+    private static Object receive(Environment env, BObject consumer, Receiver receiver) {
+        JmsSessionObserver observer = JmsSessionObserver.of(consumer);
+        JmsConsumerScope scope = JmsConsumerScope.of(consumer);
+        ObserverContext observerContext = JmsTracingUtil.startCall(env, observer.connection(), scope.destination(),
+                scope.consumerGroup());
         CompletableFuture<Object> balFuture = new CompletableFuture<>();
         Thread.startVirtualThread(() -> {
             try {
-                Message message = nativeConsumer.receiveNoWait();
+                Message message = receiver.receive();
                 if (Objects.isNull(message)) {
                     balFuture.complete(null);
                 } else {
-                    BMap<BString, Object> ballerinaMsg = getBallerinaMessage(message);
+                    BMap<BString, Object> ballerinaMsg = bind(observer, observerContext, scope, message);
                     balFuture.complete(ballerinaMsg);
                 }
             } catch (JMSException exception) {
+                observer.connection().failed(exception);
                 BError bError = createError(JMS_ERROR,
                         String.format("Error occurred while receiving messages: %s", exception.getMessage()),
                         exception);
@@ -190,17 +194,44 @@ public class Actions {
         return Util.getResult(balFuture);
     }
 
+    // Converts a received message to a Ballerina message and records its delivery, whether or not it converts
+    private static BMap<BString, Object> bind(JmsSessionObserver observer, ObserverContext observerContext,
+                                              JmsConsumerScope scope, Message message)
+            throws JMSException, BallerinaJmsException {
+        long size = JmsEventObserver.sizeOf(message);
+        long startNanos = System.nanoTime();
+        BMap<BString, Object> ballerinaMsg;
+        try {
+            ballerinaMsg = getBallerinaMessage(message);
+        } catch (JMSException | BallerinaJmsException | RuntimeException exception) {
+            observer.bound(scope, startNanos, exception);
+            observer.delivered(scope, size, false,
+                    JmsTracingUtil.traceReceive(observerContext, message, scope.destination(), size));
+            throw exception;
+        }
+        observer.bound(scope, startNanos, null);
+        observer.delivered(scope, size, true,
+                JmsTracingUtil.traceReceive(observerContext, message, scope.destination(), size));
+        observer.shareWith(ballerinaMsg);
+        return ballerinaMsg;
+    }
+
     /**
      * Closes the message consumer.
      *
+     * @param env Ballerina runtime environment
      * @param consumer Ballerina consumer object
      * @return A Ballerina `jms:Error` if the JMS provider fails to close the consumer due to some internal error
      */
-    public static Object close(BObject consumer) {
+    public static Object close(Environment env, BObject consumer) {
         MessageConsumer nativeConsumer = (MessageConsumer) consumer.getNativeData(NATIVE_CONSUMER);
+        JmsEventObserver observer = JmsSessionObserver.of(consumer).connection();
+        observer.tagRuntimeCall(env, JmsConsumerScope.of(consumer).destination().template());
         try {
+            // Messages the consumer received stay with its session until the session settles or closes
             nativeConsumer.close();
         } catch (JMSException exception) {
+            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error occurred while closing the message consumer: %s", exception.getMessage()),
                     exception);
@@ -211,20 +242,40 @@ public class Actions {
     /**
      * Acknowledges all consumed messages of the session of this consumed message.
      *
+     * @param env Ballerina runtime environment
+     * @param self The Ballerina consumer or Caller the acknowledge is called on
      * @param message Ballerina JMS message
      * @return A Ballerina `jms:Error` if the JMS provider fails to acknowledge the messages due to some internal error.
      */
-    public static Object acknowledge(BMap<BString, Object> message) {
+    public static Object acknowledge(Environment env, BObject self, BMap<BString, Object> message) {
+        JmsSessionObserver observer = JmsSessionObserver.of(message);
+        if (observer == null) {
+            observer = JmsSessionObserver.of(self);
+        }
+        ObserverContext observerContext = JmsTracingUtil.startSessionCall(env, observer);
         try {
             Object nativeMessage = message.getNativeData(NATIVE_MESSAGE);
             if (Objects.nonNull(nativeMessage)) {
                 ((Message) nativeMessage).acknowledge();
+                if (observer.isClientAcknowledged()) {
+                    JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.acknowledgeOutcome(null),
+                            observer.acknowledged(null), false);
+                }
             }
         } catch (JMSException exception) {
+            if (observer.isClientAcknowledged()) {
+                JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.acknowledgeOutcome(exception),
+                        observer.acknowledged(exception), false);
+            }
             return createError(JMS_ERROR,
                     String.format("Error occurred while sending acknowledgement for the message: %s",
                             exception.getMessage()), exception);
         }
         return null;
+    }
+
+    @FunctionalInterface
+    private interface Receiver {
+        Message receive() throws JMSException;
     }
 }

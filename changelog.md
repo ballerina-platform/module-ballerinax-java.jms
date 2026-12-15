@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - [Introduce JMS transaction support for JMS listener service model](https://github.com/ballerina-platform/ballerina-library/issues/8696)
+- Add the `event_*` metrics of the Observability Standard for Event Integrations (`event_total`, `event_bytes_transferred_total`, `event_databinding_duration_seconds`, `event_inprogress`, `event_links_active`), counting each message as it is published, received and settled by an acknowledge, commit, rollback or session close
+- Add distributed tracing: the trace context is propagated in the `traceparent`, `tracestate` and `baggage` message properties, a listener's handler span continues the trace of the message's publisher, and receive, acknowledge, commit and rollback spans link to the messages they concern
+- Tag the runtime's own client and handler metrics with `module`, `protocol`, `type`, `destination.template` and `host`
+
+### Changed
+- Build against Ballerina 2201.14.2 and Java 25, which span links need
 
 ## [1.1.0] - 2025-02-18
 
