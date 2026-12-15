@@ -78,12 +78,12 @@ public final class JmsEventObserver {
     private final String serverPort;
     private final Set<JmsSessionObserver> sessions = ConcurrentHashMap.newKeySet();
 
-    // Fixed once the link series is registered, so that a listener's connection never shows as a client
+    // A connection is a client's until the listener that created it marks it
     private volatile String type = JmsObservabilityConstants.TYPE_CLIENT;
     // Guarded by this
     private LinkState linkState = LinkState.NEW;
-    private boolean linkRegistered = false;
-    private boolean pendingUp = false;
+    // Whether the provider reported a failure before the connection was up, which start() must not hide
+    private boolean failedBeforeUp = false;
 
     JmsEventObserver(boolean enabled, String providerUrl) {
         this.enabled = enabled;
@@ -93,17 +93,38 @@ public final class JmsEventObserver {
     }
 
     /**
-     * Creates the observer of a connection that has just started and attaches it to the Ballerina object. The link
-     * is reported once the connection is known to be a client's or a listener's.
+     * Creates the observer of a connection and attaches it to the Ballerina object, before the connection's
+     * exception listener is installed, so that no failure callback is lost. Its link series is registered at 0.
+     *
+     * @return the observer, or one that records nothing
      */
-    public static void attach(BObject connection, String providerUrl) {
+    public static JmsEventObserver attach(BObject connection, String providerUrl) {
         try {
             JmsEventObserver observer = new JmsEventObserver(ObserveUtils.isObservabilityEnabled(), providerUrl);
-            observer.linkState(true);
+            if (observer.enabled) {
+                JmsMetricsUtil.reportLinksActive(observer.context(), 0);
+            }
             connection.addNativeData(NATIVE_DATA_KEY, observer);
+            return observer;
         } catch (Throwable t) {
             log.debug("Failed to attach the JMS connection observer", t);
+            return new JmsEventObserver(false, null);
         }
+    }
+
+    /**
+     * Records the connection having started, unless the provider already reported it failed.
+     */
+    public void started() {
+        if (!enabled) {
+            return;
+        }
+        synchronized (this) {
+            if (failedBeforeUp) {
+                return;
+            }
+        }
+        linkState(true);
     }
 
     /**
@@ -119,7 +140,8 @@ public final class JmsEventObserver {
     }
 
     /**
-     * Marks the connection as the one a listener created. Call it before any session is created.
+     * Marks the connection as the one a listener created, moving its link from the client series to the listener
+     * series. The listener calls it right after it creates the connection, before any session exists.
      */
     public void markListener() {
         if (!enabled) {
@@ -127,37 +149,21 @@ public final class JmsEventObserver {
         }
         try {
             synchronized (this) {
-                if (!linkRegistered) {
-                    type = JmsObservabilityConstants.TYPE_LISTENER;
-                }
-            }
-            confirmType();
-        } catch (Throwable t) {
-            log.debug("Failed to mark a JMS connection as a listener's", t);
-        }
-    }
-
-    /**
-     * Fixes the type of the connection and registers its link series.
-     */
-    public void confirmType() {
-        if (!enabled) {
-            return;
-        }
-        try {
-            synchronized (this) {
-                if (linkRegistered || linkState == LinkState.CLOSED) {
+                if (JmsObservabilityConstants.TYPE_LISTENER.equals(type) || linkState == LinkState.CLOSED) {
                     return;
                 }
-                linkRegistered = true;
+                boolean up = linkState == LinkState.UP;
+                if (up) {
+                    JmsMetricsUtil.reportLinksActive(context(), -1);
+                }
+                type = JmsObservabilityConstants.TYPE_LISTENER;
                 JmsMetricsUtil.reportLinksActive(context(), 0);
-                if (pendingUp) {
+                if (up) {
                     JmsMetricsUtil.reportLinksActive(context(), 1);
-                    linkState = LinkState.UP;
                 }
             }
         } catch (Throwable t) {
-            log.debug("Failed to register the JMS connection link", t);
+            log.debug("Failed to mark a JMS connection as a listener's", t);
         }
     }
 
@@ -179,7 +185,6 @@ public final class JmsEventObserver {
 
     void sessionOpened(JmsSessionObserver session) {
         if (enabled) {
-            confirmType();
             sessions.add(session);
         }
     }
@@ -288,10 +293,6 @@ public final class JmsEventObserver {
                 if (linkState == LinkState.CLOSED) {
                     return;
                 }
-                if (!linkRegistered) {
-                    pendingUp = up;
-                    return;
-                }
                 if (up && linkState != LinkState.UP) {
                     JmsMetricsUtil.reportLinksActive(context(), 1);
                     linkState = LinkState.UP;
@@ -318,6 +319,14 @@ public final class JmsEventObserver {
      * Records the provider reporting a problem with the connection through its exception listener.
      */
     public void connectionFailed() {
+        if (!enabled) {
+            return;
+        }
+        synchronized (this) {
+            if (linkState == LinkState.NEW) {
+                failedBeforeUp = true;
+            }
+        }
         linkState(false);
     }
 
@@ -334,7 +343,7 @@ public final class JmsEventObserver {
                 session.closed();
             }
             synchronized (this) {
-                if (linkState == LinkState.UP && linkRegistered) {
+                if (linkState == LinkState.UP) {
                     JmsMetricsUtil.reportLinksActive(context(), -1);
                 }
                 linkState = LinkState.CLOSED;

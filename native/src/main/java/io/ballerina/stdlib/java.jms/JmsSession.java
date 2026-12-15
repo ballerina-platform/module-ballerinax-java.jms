@@ -54,7 +54,6 @@ public class JmsSession {
     public static Object init(Environment env, BObject session, BObject connection, BString ackMode) {
         int sessionAckMode = getSessionAckMode(ackMode.getValue());
         JmsEventObserver observer = JmsEventObserver.of(connection);
-        observer.confirmType();
         observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
@@ -156,8 +155,7 @@ public class JmsSession {
             JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.commitOutcome(), observer.committed(null),
                     true);
         } catch (JMSException exception) {
-            JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.commitOutcome(),
-                    observer.committed(exception), true);
+            JmsTracingUtil.traceFailedCommit(observerContext, observer.committed(exception));
             return createError(JMS_ERROR,
                     String.format("Error while committing the JMS transaction: %s", exception.getMessage()), exception);
         }

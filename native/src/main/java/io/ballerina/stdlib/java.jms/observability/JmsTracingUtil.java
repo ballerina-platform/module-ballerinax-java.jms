@@ -220,6 +220,20 @@ public final class JmsTracingUtil {
      */
     public static void traceSettlement(ObserverContext context, String outcome, JmsSessionObserver.Settlement settled,
                                        boolean transaction) {
+        traceSettlement(context, outcome, null, settled, transaction);
+    }
+
+    /**
+     * Tags the span of a failed commit: the provider rolls the transaction back, so it is recorded as
+     * {@code rolled_back} with the reason {@code commit_failed}.
+     */
+    public static void traceFailedCommit(ObserverContext context, JmsSessionObserver.Settlement settled) {
+        traceSettlement(context, JmsObservabilityConstants.OUTCOME_ROLLED_BACK,
+                JmsObservabilityConstants.REASON_COMMIT_FAILED, settled, true);
+    }
+
+    private static void traceSettlement(ObserverContext context, String outcome, String reason,
+                                        JmsSessionObserver.Settlement settled, boolean transaction) {
         BSpan span = spanOf(context);
         if (span == null || settled == null) {
             return;
@@ -228,6 +242,9 @@ public final class JmsTracingUtil {
             Map<String, String> tags = new HashMap<>();
             tags.put(JmsObservabilityConstants.TAG_EVENT_STAGE, JmsObservabilityConstants.STAGE_SETTLED);
             tags.put(JmsObservabilityConstants.TAG_EVENT_OUTCOME, outcome);
+            if (reason != null) {
+                tags.put(JmsObservabilityConstants.TAG_EVENT_OUTCOME_REASON, reason);
+            }
             if (settled.count() > 1 || (transaction && settled.count() > 0)) {
                 tags.put(JmsObservabilityConstants.TAG_EVENT_BATCH_SIZE, String.valueOf(settled.count()));
             }

@@ -69,10 +69,13 @@ public class JmsConnection {
             if (jmsConnection.getClientID() == null) {
                 jmsConnection.setClientID(UUID.randomUUID().toString());
             }
+            // Attached before the exception listener, so a failure the provider reports during start is recorded
+            JmsEventObserver observer = JmsEventObserver.attach(connection,
+                    connectionConfig.getStringValue(PROVIDER_URL).getValue());
             jmsConnection.setExceptionListener(new LoggingExceptionListener(connection));
             jmsConnection.start();
             connection.addNativeData(NATIVE_CONNECTION, jmsConnection);
-            JmsEventObserver.attach(connection, connectionConfig.getStringValue(PROVIDER_URL).getValue());
+            observer.started();
         } catch (BallerinaJmsException e) {
             return createError(JMS_ERROR, e.getMessage(), e);
         } catch (JMSException e) {
@@ -179,7 +182,6 @@ public class JmsConnection {
     public static Object start(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
         JmsEventObserver observer = JmsEventObserver.of(connection);
-        observer.confirmType();
         observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeConnection.start();
@@ -212,7 +214,6 @@ public class JmsConnection {
     public static Object stop(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
         JmsEventObserver observer = JmsEventObserver.of(connection);
-        observer.confirmType();
         observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             // A stopped connection holds deliveries but stays connected, so the link stays up
@@ -237,7 +238,6 @@ public class JmsConnection {
     public static Object close(Environment env, BObject connection) {
         Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
         JmsEventObserver observer = JmsEventObserver.of(connection);
-        observer.confirmType();
         observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeConnection.close();

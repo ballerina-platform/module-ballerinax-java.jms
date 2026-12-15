@@ -440,13 +440,18 @@ public class JmsObservabilityTest {
     // Link state
 
     @Test
-    public void testLinkIsReportedOnceTheTypeIsKnown() {
+    public void testLinkIsUpOnceTheConnectionStarts() {
         JmsEventObserver connection = new JmsEventObserver(true, URL);
-        connection.linkState(true);
         Assert.assertFalse(connection.isUp());
+        connection.started();
+        Assert.assertTrue(connection.isUp());
+        Assert.assertEquals(connection.getType(), "client");
+        // The listener's mark moves the link to the listener series and keeps it up
         connection.markListener();
         Assert.assertEquals(connection.getType(), "listener");
         Assert.assertTrue(connection.isUp());
+        connection.markListener();
+        Assert.assertEquals(connection.getType(), "listener");
         connection.linkState(false);
         Assert.assertFalse(connection.isUp());
         connection.failed(new IOException("reset"));
@@ -459,29 +464,43 @@ public class JmsObservabilityTest {
     }
 
     @Test
-    public void testTypeIsFixedOnceTheLinkIsRegistered() {
+    public void testFailureDuringStartIsNotHidden() {
         JmsEventObserver connection = new JmsEventObserver(true, URL);
-        connection.confirmType();
-        connection.markListener();
-        Assert.assertEquals(connection.getType(), "client");
+        connection.connectionFailed();
+        connection.started();
+        Assert.assertFalse(connection.isUp());
+        // A later operation that reaches the provider brings it up
+        connection.linkState(true);
+        Assert.assertTrue(connection.isUp());
     }
 
     @Test
     public void testClosedLinkStaysClosed() {
         JmsEventObserver connection = new JmsEventObserver(true, URL);
-        connection.confirmType();
-        connection.linkState(true);
+        connection.started();
         connection.closed();
         connection.linkState(true);
-        connection.confirmType();
+        connection.started();
+        connection.markListener();
         Assert.assertFalse(connection.isUp());
+        Assert.assertEquals(connection.getType(), "client");
+    }
+
+    @Test
+    public void testDeliveryRecordedAfterCloseIsNotLeftInFlight() {
+        JmsSessionObserver session = session(Session.CLIENT_ACKNOWLEDGE);
+        session.closed();
+        session.delivered(ORDERS, 10, true, null);
+        Assert.assertEquals(session.inflight(), 0);
+        Assert.assertEquals(session.acknowledged(null).count(), 0);
     }
 
     @Test
     public void testDisabledObserversRecordNothing() {
         JmsEventObserver connection = JmsEventObserver.of(null);
         connection.markListener();
-        connection.confirmType();
+        connection.started();
+        connection.connectionFailed();
         connection.linkState(true);
         connection.closed();
         Assert.assertFalse(connection.isUp());

@@ -176,12 +176,19 @@ public final class JmsSessionObserver {
                 connection.settled(scope, JmsObservabilityConstants.OUTCOME_ACCEPTED, NONE, 1);
                 return;
             }
+            boolean lateForClose;
             synchronized (lock) {
-                if (closed) {
-                    return;
+                lateForClose = closed;
+                if (!lateForClose) {
+                    unsettled.merge(scope, 1L, Long::sum);
+                    addLink(receivedLinks, link);
                 }
-                unsettled.merge(scope, 1L, Long::sum);
-                addLink(receivedLinks, link);
+            }
+            if (lateForClose) {
+                // The session closed while this delivery was being recorded, so the message goes back to the
+                // provider like the ones the close released
+                connection.settled(scope, JmsObservabilityConstants.OUTCOME_RELEASED, NONE, 1);
+                return;
             }
             connection.inflight(scope, 1);
         } catch (Throwable t) {
@@ -288,6 +295,8 @@ public final class JmsSessionObserver {
         try {
             Drained drained = drain(true);
             settleAll(drained.received, JmsObservabilityConstants.OUTCOME_RELEASED, NONE);
+            // A rollback is a round trip to the provider, so its success shows the link is up
+            connection.linkState(true);
             return new Settlement(count(drained.received), countPublished(drained.published), drained.links);
         } catch (Throwable t) {
             log.debug("Failed to record a JMS rollback", t);

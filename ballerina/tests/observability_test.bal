@@ -63,7 +63,9 @@ service Service "obs-traced" on obsTracedListener {
 function beforeObservabilityTests() returns error? {
     // Drain what a killed earlier run left on the queues
     Session session = check obsConnection->createSession(AUTO_ACKNOWLEDGE);
-    foreach string queue in [OBS_AUTO_QUEUE, OBS_CLIENT_ACK_QUEUE, OBS_TX_QUEUE] {
+    // Drained before the listener tests attach their listeners to them
+    foreach string queue in [OBS_AUTO_QUEUE, OBS_CLIENT_ACK_QUEUE, OBS_TX_QUEUE, OBS_LISTENER_QUEUE,
+            OBS_BINDING_QUEUE] {
         MessageConsumer consumer = check session.createConsumer(destination = {'type: QUEUE, name: queue});
         Message? leftover = check consumer->receive(200);
         while leftover is Message {
@@ -359,12 +361,14 @@ function testSpansOfEveryDelivery() returns error? {
     }
     test:assertTrue(waitUntil(isolated function() returns boolean => tracedReceived() >= before + 3),
             "The listener did not get three messages");
-    // The handler spans end after the handlers return
-    runtime:sleep(1);
+    // A handler span ends only after its handler returns, so wait for one per sent message
+    mockextension:Span[] sends = finishedSpans().filter(span => span.tags["destination.name"] == OBS_TRACED_QUEUE
+            && span.tags["type"] == "client" && span.tags.hasKey("event.id"));
+    final readonly & string[] sentIds = sends.map(send => send.tags["event.id"] ?: "").cloneReadOnly();
+    test:assertTrue(waitUntil(isolated function() returns boolean => handlerSpansFinished(sentIds)),
+            "The handler spans of the deliveries did not finish");
 
     mockextension:Span[] spans = finishedSpans();
-    mockextension:Span[] sends = spans.filter(span => span.tags["destination.name"] == OBS_TRACED_QUEUE
-            && span.tags["type"] == "client" && span.tags.hasKey("event.id"));
     mockextension:Span[] handlers = spans.filter(span => span.tags["destination.name"] == OBS_TRACED_QUEUE
             && span.tags["handler.name"] == "onMessage");
     test:assertEquals(sends.length(), 3, "Expected a send span per message");
@@ -450,6 +454,17 @@ isolated function assertTagSet(string name, string[] expected) {
             test:assertFalse(metric.tags.hasKey(tag), string `${name} carries the event-scoped tag ${tag}`);
         }
     }
+}
+
+// Whether a finished handler span exists for each of the given message ids
+isolated function handlerSpansFinished(readonly & string[] eventIds) returns boolean {
+    mockextension:Span[] handlers = finishedSpans().filter(span => span.tags["handler.name"] == "onMessage");
+    foreach string eventId in eventIds {
+        if !handlers.some(handler => handler.tags["event.id"] == eventId) {
+            return false;
+        }
+    }
+    return true;
 }
 
 isolated function tracedReceived() returns int {
