@@ -68,6 +68,21 @@ public class JmsObservabilityTest {
     }
 
     @Test
+    public void testUserInfoWithDelimitersIsNotInServer() {
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://user;secret@Broker.Example:61616"),
+                new String[]{"broker.example", "61616"});
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://us,er:p)w@host:61617"),
+                new String[]{"host", "61617"});
+        // An '@' in the path or query is not user info, and a ';' parameter still ends the authority
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://host:61616?jms.user=a@b"),
+                new String[]{"host", "61616"});
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://host:61618;transport.trace=false"),
+                new String[]{"host", "61618"});
+        Assert.assertEquals(JmsEventObserver.parseServer("failover:(tcp://a:61616,tcp://u@b:61617)"),
+                new String[]{"a", "61616"});
+    }
+
+    @Test
     public void testFirstBrokerOfFailoverUrl() {
         Assert.assertEquals(JmsEventObserver.parseServer("failover:(tcp://a.example:61616,tcp://b.example:61617)"
                 + "?randomize=false"), new String[]{"a.example", "61616"});
@@ -321,6 +336,7 @@ public class JmsObservabilityTest {
             session.delivered(ORDERS, 10, false, null);
             Assert.assertEquals(session.inflight(), 0);
             Assert.assertEquals(session.acknowledged(null).count() + session.committed(null).count(), 0);
+            Assert.assertEquals(session.rolledBack(null).count(), 0);
         }
     }
 
@@ -418,7 +434,20 @@ public class JmsObservabilityTest {
         JmsSessionObserver.Settlement settled = session.committed(null);
         Assert.assertEquals(settled.received(), 200);
         Assert.assertEquals(settled.published(), 200);
-        Assert.assertEquals(settled.links().size(), JmsObservabilityConstants.MAX_SPAN_LINKS);
+        // Received and sent candidates are capped apart; the span takes at most MAX_SPAN_LINKS of them
+        Assert.assertEquals(settled.links().size(), 2 * JmsObservabilityConstants.MAX_SPAN_LINKS);
+    }
+
+    @Test
+    public void testSendsAreNotCrowdedOutByAFullBatchOfReceives() {
+        JmsSessionObserver session = session(Session.SESSION_TRANSACTED);
+        JmsSettlementLink received = new JmsSettlementLink(Map.of("traceparent", TRACEPARENT), Map.of(), Map.of());
+        for (int i = 0; i < JmsObservabilityConstants.MAX_SPAN_LINKS; i++) {
+            session.delivered(ORDERS, 1, true, received);
+        }
+        JmsSettlementLink sent = new JmsSettlementLink(Map.of(), Map.of("traceparent", TRACEPARENT), Map.of());
+        session.published(AUDIT.destination(), 1, null, sent);
+        Assert.assertTrue(session.committed(null).links().contains(sent));
     }
 
     @Test
@@ -435,6 +464,17 @@ public class JmsObservabilityTest {
         Assert.assertEquals(second.inflight(), 0);
         Assert.assertEquals(first.acknowledged(null).count(), 0);
         Assert.assertFalse(connection.isUp());
+    }
+
+    @Test
+    public void testSessionOpenedAfterCloseIsClosed() {
+        JmsEventObserver connection = new JmsEventObserver(true, URL);
+        connection.closed();
+        JmsSessionObserver late = new JmsSessionObserver(connection, Session.CLIENT_ACKNOWLEDGE);
+        connection.sessionOpened(late);
+        late.delivered(ORDERS, 1, true, null);
+        Assert.assertEquals(late.inflight(), 0);
+        Assert.assertEquals(late.acknowledged(null).count(), 0);
     }
 
     // Link state

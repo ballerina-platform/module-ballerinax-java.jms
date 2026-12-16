@@ -37,6 +37,7 @@ import java.util.UUID;
 import javax.jms.Connection;
 import javax.jms.ConnectionFactory;
 import javax.jms.JMSException;
+import javax.naming.Context;
 import javax.naming.InitialContext;
 import javax.naming.NamingException;
 
@@ -70,8 +71,7 @@ public class JmsConnection {
                 jmsConnection.setClientID(UUID.randomUUID().toString());
             }
             // Attached before the exception listener, so a failure the provider reports during start is recorded
-            JmsEventObserver observer = JmsEventObserver.attach(connection,
-                    connectionConfig.getStringValue(PROVIDER_URL).getValue());
+            JmsEventObserver observer = JmsEventObserver.attach(connection, effectiveProviderUrl(connectionConfig));
             jmsConnection.setExceptionListener(new LoggingExceptionListener(connection));
             jmsConnection.start();
             connection.addNativeData(NATIVE_CONNECTION, jmsConnection);
@@ -83,6 +83,20 @@ public class JmsConnection {
                     String.format("Error occurred while initializing and starring connection: %s", e.getMessage()), e);
         }
         return null;
+    }
+
+    // The provider URL the connection factory gets: an entry in `properties` overrides `providerUrl`
+    @SuppressWarnings("unchecked")
+    private static String effectiveProviderUrl(BMap<BString, Object> connectionConfigs) {
+        Object properties = connectionConfigs.get(PROPERTIES);
+        if (properties instanceof BMap<?, ?> additionalProperties) {
+            Object override = ((BMap<BString, Object>) additionalProperties)
+                    .get(StringUtils.fromString(Context.PROVIDER_URL));
+            if (override instanceof BString url) {
+                return url.getValue();
+            }
+        }
+        return connectionConfigs.getStringValue(PROVIDER_URL).getValue();
     }
 
     private static Connection createJmsConnection(BMap<BString, Object> connectionConfigs)

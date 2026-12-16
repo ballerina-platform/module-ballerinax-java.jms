@@ -181,7 +181,7 @@ public class Actions {
 
     private static void sent(JmsSessionObserver observer, ObserverContext observerContext, Message message,
                              JmsDestination destination, BMap<BString, Object> balMessage, Throwable error) {
-        long size = JmsEventObserver.sizeOf(balMessage);
+        long size = JmsEventObserver.needsPayloadSize() ? JmsEventObserver.sizeOf(balMessage) : 0;
         observer.published(destination, size, error,
                 error == null ? JmsTracingUtil.tracePublish(observerContext, message, destination, size) : null);
     }

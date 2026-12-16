@@ -84,6 +84,8 @@ public final class JmsEventObserver {
     private LinkState linkState = LinkState.NEW;
     // Whether the provider reported a failure before the connection was up, which start() must not hide
     private boolean failedBeforeUp = false;
+    // Guarded by this. Set when close() takes its final snapshot of the sessions
+    private boolean closing = false;
 
     JmsEventObserver(boolean enabled, String providerUrl) {
         this.enabled = enabled;
@@ -185,8 +187,19 @@ public final class JmsEventObserver {
     }
 
     void sessionOpened(JmsSessionObserver session) {
-        if (enabled) {
-            sessions.add(session);
+        if (!enabled) {
+            return;
+        }
+        boolean late;
+        synchronized (this) {
+            late = closing;
+            if (!late) {
+                sessions.add(session);
+            }
+        }
+        if (late) {
+            // The connection closed after the session was created: closing it closed this session too
+            session.closed();
         }
     }
 
@@ -340,7 +353,12 @@ public final class JmsEventObserver {
             return;
         }
         try {
-            for (JmsSessionObserver session : List.copyOf(sessions)) {
+            List<JmsSessionObserver> open;
+            synchronized (this) {
+                closing = true;
+                open = List.copyOf(sessions);
+            }
+            for (JmsSessionObserver session : open) {
                 session.closed();
             }
             synchronized (this) {
@@ -409,6 +427,13 @@ public final class JmsEventObserver {
             log.debug("Failed to tag a JMS client call", t);
             return null;
         }
+    }
+
+    /**
+     * Whether metrics or tracing is on, so that a payload size is worth computing.
+     */
+    public static boolean needsPayloadSize() {
+        return ObserveUtils.isMetricsEnabled() || ObserveUtils.isTracingEnabled();
     }
 
     /**
@@ -511,18 +536,13 @@ public final class JmsEventObserver {
             // An opaque URL such as file:/path, or a composite one with no broker URL inside
             return unknown;
         }
-        int end = url.length();
-        for (char delimiter : new char[]{'/', '?', ',', ')', '\'', '"', ';', ' '}) {
-            int index = url.indexOf(delimiter);
-            if (index >= 0 && index < end) {
-                end = index;
-            }
-        }
-        String authority = url.substring(0, end);
-        int at = authority.lastIndexOf('@');
+        // User info can hold any of the delimiters below except '/', '?' and '#', so it is dropped first, up to its
+        // last '@' before the path or query
+        int at = url.substring(0, indexOfAny(url, "/?# ")).lastIndexOf('@');
         if (at >= 0) {
-            authority = authority.substring(at + 1);
+            url = url.substring(at + 1);
         }
+        String authority = url.substring(0, indexOfAny(url, "/?#,)'\"; "));
         String host;
         String port = null;
         if (authority.startsWith("[")) {
@@ -550,6 +570,16 @@ public final class JmsEventObserver {
             port = scheme == null ? NONE : DEFAULT_PORTS.getOrDefault(scheme, NONE);
         }
         return new String[]{host.toLowerCase(Locale.ROOT), port};
+    }
+
+    // Index of the first of the given characters in the text, or its length if none is in it
+    private static int indexOfAny(String text, String characters) {
+        for (int i = 0; i < text.length(); i++) {
+            if (characters.indexOf(text.charAt(i)) >= 0) {
+                return i;
+            }
+        }
+        return text.length();
     }
 
     private static boolean isSchemeChar(char c) {

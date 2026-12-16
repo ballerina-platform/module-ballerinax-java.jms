@@ -54,7 +54,8 @@ public final class JmsSessionObserver {
     private final boolean enabled;
 
     private final Object lock = new Object();
-    // Guarded by lock. Counts are exact; links are capped, as a span takes at most MAX_SPAN_LINKS of them.
+    // Guarded by lock. Counts are exact. The received and the publish links are each capped at MAX_SPAN_LINKS, and
+    // the settlement span applies the same cap again after leaving out its own parent.
     private boolean closed = false;
     private final Map<JmsConsumerScope, Long> unsettled = new HashMap<>();
     private final List<JmsSettlementLink> receivedLinks = new ArrayList<>();
@@ -164,12 +165,14 @@ public final class JmsSessionObserver {
             connection.linkState(true);
             if (!bound) {
                 connection.skipped(scope, JmsObservabilityConstants.REASON_VALIDATION_FAILED);
-            }
-            if (!bound) {
-                // Never given to the application, so its fate is decided now; a later acknowledge or commit of the
-                // session does not count it again
-                connection.settled(scope, JmsObservabilityConstants.OUTCOME_REJECTED,
-                        JmsObservabilityConstants.REASON_VALIDATION_FAILED, 1);
+                if (settlesOnDelivery()) {
+                    // The provider has already taken it off the destination, and the application never got it
+                    connection.settled(scope, JmsObservabilityConstants.OUTCOME_REJECTED,
+                            JmsObservabilityConstants.REASON_VALIDATION_FAILED, 1);
+                }
+                // In a transacted or client-acknowledge session the connector cannot settle one message by itself:
+                // the session's next commit, rollback or acknowledge decides it with the rest. It was never given to
+                // the application, so it is not in flight, and it is counted as skipped only, never as settled
                 return;
             }
             if (settlesOnDelivery()) {
@@ -367,9 +370,9 @@ public final class JmsSessionObserver {
             if (includePublishes) {
                 published.putAll(pendingPublishes);
                 pendingPublishes.clear();
-                for (JmsSettlementLink link : publishLinks) {
-                    addLink(links, link);
-                }
+                // Not capped together with the received links, so a full batch of receives does not crowd out the
+                // sends before the settlement span has left out its parent
+                links.addAll(publishLinks);
                 publishLinks.clear();
             }
             return new Drained(received, published, links);
@@ -406,7 +409,8 @@ public final class JmsSessionObserver {
      *
      * @param received  messages received in the session that it settled
      * @param published sends of the transaction that it ended
-     * @param links     the spans to link the settlement to, at most {@code MAX_SPAN_LINKS}
+     * @param links     the spans to link the settlement to: at most {@code MAX_SPAN_LINKS} received and as many sent;
+     *                  the span takes at most {@code MAX_SPAN_LINKS} of them
      */
     public record Settlement(int received, int published, List<JmsSettlementLink> links) {
 

@@ -111,7 +111,7 @@ public class ListenerImpl implements MessageListener {
 
     // Builds the handler arguments and records the delivery, whether or not the message binds
     private HandlerCall bind(ObjectType serviceType, Message message) throws JMSException, BallerinaJmsException {
-        long size = JmsEventObserver.sizeOf(message);
+        long size = JmsEventObserver.needsPayloadSize() ? JmsEventObserver.sizeOf(message) : 0;
         long startNanos = System.nanoTime();
         Object[] params;
         try {

@@ -198,7 +198,7 @@ public class Actions {
     private static BMap<BString, Object> bind(JmsSessionObserver observer, ObserverContext observerContext,
                                               JmsConsumerScope scope, Message message)
             throws JMSException, BallerinaJmsException {
-        long size = JmsEventObserver.sizeOf(message);
+        long size = JmsEventObserver.needsPayloadSize() ? JmsEventObserver.sizeOf(message) : 0;
         long startNanos = System.nanoTime();
         BMap<BString, Object> ballerinaMsg;
         try {

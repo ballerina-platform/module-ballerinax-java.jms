@@ -155,7 +155,11 @@ public class JmsSession {
             JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.commitOutcome(), observer.committed(null),
                     true);
         } catch (JMSException exception) {
-            JmsTracingUtil.traceFailedCommit(observerContext, observer.committed(exception));
+            JmsSessionObserver.Settlement settled = observer.committed(exception);
+            if (observer.isTransacted()) {
+                // A session with no transaction rejects the commit and has nothing to roll back
+                JmsTracingUtil.traceFailedCommit(observerContext, settled);
+            }
             return createError(JMS_ERROR,
                     String.format("Error while committing the JMS transaction: %s", exception.getMessage()), exception);
         }
