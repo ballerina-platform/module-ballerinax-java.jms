@@ -83,6 +83,16 @@ public class JmsObservabilityTest {
     }
 
     @Test
+    public void testAtSignBeforeThePathIsAlwaysTakenAsUserInfo() {
+        // "u;p@h" and "h:1;p=x@b" cannot be told apart by URI syntax. Text up to the last '@' is always dropped, so
+        // a user name never becomes the server; a ';' parameter holding '@' (which no supported provider uses) gives
+        // the text after it
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://user;p=x@host:61618"),
+                new String[]{"host", "61618"});
+        Assert.assertEquals(JmsEventObserver.parseServer("tcp://host:61618;p=a@b"), new String[]{"b", "61616"});
+    }
+
+    @Test
     public void testFirstBrokerOfFailoverUrl() {
         Assert.assertEquals(JmsEventObserver.parseServer("failover:(tcp://a.example:61616,tcp://b.example:61617)"
                 + "?randomize=false"), new String[]{"a.example", "61616"});

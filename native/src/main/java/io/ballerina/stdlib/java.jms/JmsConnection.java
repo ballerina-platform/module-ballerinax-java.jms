@@ -85,13 +85,20 @@ public class JmsConnection {
         return null;
     }
 
-    // The provider URL the connection factory gets: an entry in `properties` overrides `providerUrl`
+    // The broker URL the connection factory gets, for telemetry: an entry in `properties` overrides `providerUrl`.
+    // WSO2 MB takes its broker URL from the `connectionfactory.<name>` binding, as its `java.naming.provider.url`
+    // names a configuration file
     @SuppressWarnings("unchecked")
     private static String effectiveProviderUrl(BMap<BString, Object> connectionConfigs) {
+        String initialContextFactory = connectionConfigs.getStringValue(INITIAL_CONTEXT_FACTORY).getValue();
+        boolean wso2Mb = Constants.BMB_ICF_ALIAS.equalsIgnoreCase(initialContextFactory)
+                || Constants.MB_ICF_ALIAS.equalsIgnoreCase(initialContextFactory);
+        String key = wso2Mb
+                ? Constants.MB_CF_NAME_PREFIX + connectionConfigs.getStringValue(CONNECTION_FACTORY_NAME).getValue()
+                : Context.PROVIDER_URL;
         Object properties = connectionConfigs.get(PROPERTIES);
         if (properties instanceof BMap<?, ?> additionalProperties) {
-            Object override = ((BMap<BString, Object>) additionalProperties)
-                    .get(StringUtils.fromString(Context.PROVIDER_URL));
+            Object override = ((BMap<BString, Object>) additionalProperties).get(StringUtils.fromString(key));
             if (override instanceof BString url) {
                 return url.getValue();
             }
