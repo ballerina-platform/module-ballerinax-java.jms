@@ -1,6 +1,8 @@
 // AUTO-GENERATED FILE. DO NOT MODIFY.
+
 // This file is an auto-generated file by Ballerina persistence layer for model.
 // It should not be modified by hand.
+
 import ballerina/time;
 
 public enum OrderStatus {
@@ -15,6 +17,7 @@ public enum OrderStatus {
 public type FoodOrder record {|
     readonly int id;
     OrderStatus status;
+
     int estimatedDuration;
     time:Utc? processingStartedTime;
 |};

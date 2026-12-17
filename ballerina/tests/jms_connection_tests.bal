@@ -56,9 +56,12 @@ isolated function testCreateConnectionInvalidProviderUrl() returns error? {
     test:assertTrue(connection is Error, 
         "Connection created with invalid provider URL");
     if connection is Error {
-        test:assertEquals(connection.message(), 
-            "Error occurred while connecting to broker: Could not connect to broker URL: tcp://localhost:61615. Reason: java.net.ConnectException: Connection refused", 
-            "Invalid connection init error message");
+        // The JDK adds an OS- and version-specific detail after "Connection refused", such as
+        // " (connect failed)" on Linux or ": getsockopt" on Windows, so only the stable prefix is compared
+        string expected = "Error occurred while connecting to broker: Could not connect to broker URL: " +
+            "tcp://localhost:61615. Reason: java.net.ConnectException: Connection refused";
+        test:assertTrue(connection.message().startsWith(expected),
+            string `Invalid connection init error message: ${connection.message()}`);
     }
 }
 
