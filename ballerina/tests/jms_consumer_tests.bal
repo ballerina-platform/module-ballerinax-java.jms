@@ -167,3 +167,23 @@ isolated function afterConsumerTests() returns error? {
     check topic7Producer->close();
     check topic7Consumer->close();
 }
+
+@test:Config {
+    groups: ["consumer"]
+}
+isolated function testReceiveFromClosedConsumer() returns error? {
+    MessageConsumer consumer = check createConsumer(AUTO_ACK_SESSION, destination = {
+        'type: QUEUE,
+        name: "test-queue-closed-consumer"
+    });
+    check consumer->close();
+
+    Message|Error? response = consumer->receive(1000);
+    test:assertTrue(response is Error, "Received from a closed consumer");
+    if response is Error {
+        test:assertTrue(response.message().startsWith("Error occurred while receiving messages"),
+            string `Invalid receive error message: ${response.message()}`);
+    }
+    response = consumer->receiveNoWait();
+    test:assertTrue(response is Error, "Received from a closed consumer without waiting");
+}

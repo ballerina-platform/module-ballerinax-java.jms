@@ -169,3 +169,49 @@ isolated function testCreateSessionAfterConnectionClose() returns error? {
             "Invalid session creation failure message");
     }
 }
+
+@test:Config {
+    groups: ["connection"]
+}
+isolated function testProviderUrlOverriddenInProperties() returns error? {
+    // The connection factory takes java.naming.provider.url from `properties` over `providerUrl`
+    Connection connection = check new (
+        initialContextFactory = "org.apache.activemq.jndi.ActiveMQInitialContextFactory",
+        providerUrl = "tcp://localhost:61615",
+        properties = {"java.naming.provider.url": "tcp://localhost:61616"}
+    );
+    Session session = check connection->createSession();
+    check session->close();
+    check connection->close();
+}
+
+@test:Config {
+    groups: ["connection"]
+}
+isolated function testWso2MbConnectionWithoutTheProviderLibrary() returns error? {
+    // The WSO2 MB settings are prepared, but its initial context factory is not on the classpath
+    Connection|Error connection = new (
+        initialContextFactory = "wso2mbInitialContextFactory",
+        providerUrl = "amqp://admin:admin@clientID/carbon?brokerlist='tcp://localhost:5672'"
+    );
+    test:assertTrue(connection is Error, "Connected to WSO2 MB without its client library");
+    if connection is Error {
+        test:assertTrue(connection.message().startsWith("Error occurred while connecting to broker"),
+            string `Invalid connection init error message: ${connection.message()}`);
+    }
+}
+
+@test:Config {
+    groups: ["connection"]
+}
+isolated function testWso2MbConnectionWithoutAConnectionFactoryName() returns error? {
+    Connection|Error connection = new (
+        initialContextFactory = "bmbInitialContextFactory",
+        providerUrl = "amqp://admin:admin@clientID/carbon?brokerlist='tcp://localhost:5672'",
+        connectionFactoryName = " "
+    );
+    test:assertTrue(connection is Error, "Connected to WSO2 MB without a connection factory name");
+    if connection is Error {
+        test:assertEquals(connection.message(), "connectionFactoryName property should be set");
+    }
+}

@@ -18,13 +18,22 @@
 
 package io.ballerina.stdlib.java.jms.observability;
 
+import io.ballerina.runtime.api.creators.ErrorCreator;
+import io.ballerina.runtime.api.utils.StringUtils;
+import io.ballerina.runtime.api.values.BMap;
+import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObservabilityConstants;
+import io.ballerina.stdlib.java.jms.LoggingExceptionListener;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
 
+import javax.jms.Destination;
 import javax.jms.JMSException;
 import javax.jms.Message;
 import javax.jms.Session;
@@ -135,6 +144,9 @@ public class JmsObservabilityTest {
         Assert.assertEquals(JmsEventObserver.errorType(null), "none");
         Assert.assertEquals(JmsEventObserver.errorType(new IllegalStateException()), "IllegalStateException");
         Assert.assertEquals(JmsEventObserver.errorType(new Exception() { }), "_OTHER");
+        // A Ballerina error is named by its type
+        Assert.assertEquals(JmsEventObserver.errorType(ErrorCreator.createError(StringUtils.fromString("failed"))),
+                "error");
     }
 
     @Test
@@ -161,7 +173,7 @@ public class JmsObservabilityTest {
         Assert.assertEquals(JmsDestination.of(FakeJms.temporaryTopic("ID:abc:2")),
                 new JmsDestination("ID:abc:2", "temporary", "topic"));
         Assert.assertEquals(JmsDestination.of(FakeJms.otherDestination()), JmsDestination.UNKNOWN);
-        Assert.assertEquals(JmsDestination.of((javax.jms.Destination) null), JmsDestination.UNKNOWN);
+        Assert.assertEquals(JmsDestination.of((Destination) null), JmsDestination.UNKNOWN);
     }
 
     @Test
@@ -607,6 +619,100 @@ public class JmsObservabilityTest {
         Assert.assertNull(JmsTracingUtil.handlerLink(null, message, ORDERS.destination()));
         Assert.assertNull(JmsTracingUtil.createHandlerContext(new JmsEventObserver(true, URL), ORDERS, message, 1));
         JmsTracingUtil.traceSettlement(null, "accepted", JmsSessionObserver.Settlement.EMPTY, false);
+    }
+
+    // Observability never breaks messaging
+
+    @Test
+    public void testFailuresInsideTheConnectionObserverAreContained() {
+        JmsEventObserver connection = new JmsEventObserver(true, URL);
+        // A null scope or destination makes each recording fail inside its own guard
+        connection.published(null, 1, true, 10);
+        connection.received(null, 10);
+        connection.skipped(null, JmsObservabilityConstants.REASON_VALIDATION_FAILED);
+        connection.settled(null, JmsObservabilityConstants.OUTCOME_ACCEPTED, JmsObservabilityConstants.NONE, 1);
+        connection.inflight(null, 1);
+        connection.bound(null, System.nanoTime(), null);
+        Assert.assertTrue(connection.isEnabled());
+    }
+
+    @Test
+    public void testDisabledObserverRecordsNothing() {
+        JmsEventObserver connection = JmsEventObserver.disabled();
+        connection.published(ORDERS.destination(), 1, true, 10);
+        connection.received(ORDERS, 10);
+        connection.skipped(ORDERS, JmsObservabilityConstants.REASON_VALIDATION_FAILED);
+        connection.settled(ORDERS, JmsObservabilityConstants.OUTCOME_ACCEPTED, JmsObservabilityConstants.NONE, 1);
+        connection.inflight(ORDERS, 1);
+        connection.bound(ORDERS, System.nanoTime(), null);
+        connection.started();
+        connection.markListener();
+        connection.connectionFailed();
+        connection.closed();
+        JmsSessionObserver session = new JmsSessionObserver(connection, Session.CLIENT_ACKNOWLEDGE);
+        connection.sessionOpened(session);
+        session.delivered(ORDERS, 10, true, null);
+        Assert.assertEquals(session.inflight(), 0);
+        Assert.assertEquals(session.acknowledged(null), JmsSessionObserver.Settlement.EMPTY);
+        Assert.assertFalse(connection.isUp());
+    }
+
+    @Test
+    public void testAttachWithoutAConnectionGivesADisabledObserver() {
+        JmsEventObserver observer = JmsEventObserver.attach(null, URL);
+        Assert.assertFalse(observer.isEnabled());
+        // A session observer that cannot be attached is not an error either
+        JmsSessionObserver.attach(null, null, Session.AUTO_ACKNOWLEDGE);
+        Assert.assertEquals(JmsSessionObserver.of((BObject) null).inflight(), 0);
+    }
+
+    @Test
+    public void testUnreadableMessageGivesSafeDefaults() {
+        TextMessage message = FakeJms.unreadableMessage();
+        Assert.assertEquals(JmsEventObserver.sizeOf(message), 0);
+        Assert.assertTrue(JmsTracingUtil.traceHeadersOf(message).isEmpty());
+        Assert.assertNull(JmsTracingUtil.redeliveryCount(message));
+        Map<String, String> tags = JmsTracingUtil.deliveryTags(message, ORDERS.destination(), 5);
+        Assert.assertEquals(tags.get(JmsObservabilityConstants.TAG_EVENT_SIZE), "5");
+        Assert.assertFalse(tags.containsKey(JmsObservabilityConstants.TAG_EVENT_ID));
+    }
+
+    @Test
+    public void testUnreadableDestinationIsUnknown() {
+        Assert.assertEquals(JmsDestination.of(FakeJms.unreadableQueue()), JmsDestination.UNKNOWN);
+        Assert.assertEquals(JmsDestination.of((Destination) null), JmsDestination.UNKNOWN);
+        Assert.assertEquals(JmsDestination.of((BMap<BString, Object>) null), JmsDestination.UNKNOWN);
+    }
+
+    @Test
+    public void testScopeDefaults() {
+        JmsConsumerScope scope = new JmsConsumerScope(null, null, "");
+        Assert.assertEquals(scope.destination(), JmsDestination.UNKNOWN);
+        Assert.assertEquals(scope.consumerGroup(), JmsObservabilityConstants.NONE);
+        Assert.assertEquals(scope.handlerName(), JmsObservabilityConstants.NONE);
+        Assert.assertEquals(scope.forHandler(null).handlerName(), JmsObservabilityConstants.NONE);
+        Assert.assertEquals(JmsConsumerScope.of(null).destination(), JmsDestination.UNKNOWN);
+        // Attaching to no consumer is ignored
+        scope.attachTo(null);
+    }
+
+    @Test
+    public void testHandlerContextCarriesThePublisherTraceContext() {
+        Map<String, String> publishContext = Map.of("traceparent", TRACEPARENT);
+        JmsDeliveryObserverContext context = new JmsDeliveryObserverContext(new HashMap<>(), publishContext);
+        Assert.assertEquals(context.getProperty(ObservabilityConstants.PROPERTY_TRACE_PROPERTIES), publishContext);
+        Assert.assertNull(new JmsDeliveryObserverContext(new HashMap<>(), Map.of())
+                .getProperty(ObservabilityConstants.PROPERTY_TRACE_PROPERTIES));
+        // Without a span there is nothing to tag
+        context.setSpan(null);
+        Assert.assertNull(context.getSpan());
+    }
+
+    @Test
+    public void testExceptionListenerWithoutAConnection() {
+        // The no-argument listener has no connection, so the failure is only logged
+        new LoggingExceptionListener().onException(new JMSException("down"));
+        new LoggingExceptionListener(null).onException(new JMSException("down"));
     }
 
     private static JmsSessionObserver session(int ackMode) {

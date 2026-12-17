@@ -24,6 +24,7 @@ import java.util.Map;
 
 import javax.jms.BytesMessage;
 import javax.jms.Destination;
+import javax.jms.JMSException;
 import javax.jms.Message;
 import javax.jms.Queue;
 import javax.jms.TemporaryQueue;
@@ -123,6 +124,32 @@ final class FakeJms {
                     case "equals" -> proxy == args[0];
                     case "toString" -> "FakeDestination";
                     default -> null;
+                });
+    }
+
+    /**
+     * A text message whose getters all fail, as a provider's message can once its session is closed.
+     */
+    static TextMessage unreadableMessage() {
+        return (TextMessage) Proxy.newProxyInstance(FakeJms.class.getClassLoader(), new Class<?>[]{TextMessage.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "toString" -> "UnreadableMessage";
+                    default -> throw new JMSException("The session is closed");
+                });
+    }
+
+    /**
+     * A queue whose name cannot be read.
+     */
+    static Queue unreadableQueue() {
+        return (Queue) Proxy.newProxyInstance(FakeJms.class.getClassLoader(), new Class<?>[]{Queue.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "toString" -> "UnreadableQueue";
+                    default -> throw new JMSException("The connection is closed");
                 });
     }
 
