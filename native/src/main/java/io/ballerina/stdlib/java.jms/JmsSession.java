@@ -18,8 +18,14 @@
 
 package io.ballerina.stdlib.java.jms;
 
+import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.stdlib.java.jms.observability.JmsEventObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsObservabilityConstants;
+import io.ballerina.stdlib.java.jms.observability.JmsSessionObserver;
+import io.ballerina.stdlib.java.jms.observability.JmsTracingUtil;
 
 import javax.jms.Connection;
 import javax.jms.JMSException;
@@ -45,14 +51,18 @@ public class JmsSession {
      * @param ackMode Acknowledgment mode
      * @return A Ballerina `jms:Error` if the JMS provider fails to create the connection due to some internal error
      */
-    public static Object init(BObject session, BObject connection, BString ackMode) {
+    public static Object init(Environment env, BObject session, BObject connection, BString ackMode) {
         int sessionAckMode = getSessionAckMode(ackMode.getValue());
+        JmsEventObserver observer = JmsEventObserver.of(connection);
+        observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             Connection nativeConnection = (Connection) connection.getNativeData(NATIVE_CONNECTION);
             boolean transacted = Session.SESSION_TRANSACTED == sessionAckMode;
             Session jmsSession = nativeConnection.createSession(transacted, sessionAckMode);
             session.addNativeData(NATIVE_SESSION, jmsSession);
+            JmsSessionObserver.attach(session, connection, sessionAckMode);
         } catch (JMSException e) {
+            observer.failed(e);
             return createError(JMS_ERROR, String.format("Error while creating session: %s", e.getMessage()), e);
         }
         return null;
@@ -78,11 +88,14 @@ public class JmsSession {
      * @return A Ballerina `jms:Error` if the session fails to unsubscribe to the durable subscription due to some
      * internal error.
      */
-    public static Object unsubscribe(BObject session, BString subscriptionId) {
+    public static Object unsubscribe(Environment env, BObject session, BString subscriptionId) {
         Session nativeSession = (Session) session.getNativeData(NATIVE_SESSION);
+        JmsEventObserver observer = JmsSessionObserver.of(session).connection();
+        observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeSession.unsubscribe(subscriptionId.getValue());
         } catch (JMSException exception) {
+            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error while unsubscribing from the subscription session: %s",
                             exception.getMessage()), exception);
@@ -123,11 +136,30 @@ public class JmsSession {
      * @return {@link javax.jms.Message} or Ballerina `jms:Error` if the session is not using a local transaction or
      * else the JMS provider fails to commit the transaction due to some internal error.
      */
-    public static Object commit(BObject session) {
-        Session nativeSession = (Session) session.getNativeData(NATIVE_SESSION);
+    public static Object commit(Environment env, BObject session) {
+        return commit(env, (Session) session.getNativeData(NATIVE_SESSION), JmsSessionObserver.of(session));
+    }
+
+    /**
+     * Commits a session's transaction and records what it settled.
+     *
+     * @param env Ballerina runtime environment
+     * @param nativeSession JMS session
+     * @param observer observer of the session
+     * @return A Ballerina `jms:Error` if the commit fails
+     */
+    public static Object commit(Environment env, Session nativeSession, JmsSessionObserver observer) {
+        ObserverContext observerContext = JmsTracingUtil.startSessionCall(env, observer);
         try {
             nativeSession.commit();
+            JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.commitOutcome(), observer.committed(null),
+                    true);
         } catch (JMSException exception) {
+            JmsSessionObserver.Settlement settled = observer.committed(exception);
+            if (observer.isTransacted()) {
+                // A session with no transaction rejects the commit and has nothing to roll back
+                JmsTracingUtil.traceFailedCommit(observerContext, settled);
+            }
             return createError(JMS_ERROR,
                     String.format("Error while committing the JMS transaction: %s", exception.getMessage()), exception);
         }
@@ -141,11 +173,26 @@ public class JmsSession {
      * @return {@link javax.jms.Message} or Ballerina `jms:Error` if the session is not using a local transaction or
      * else the JMS provider fails to roll back the transaction due to some internal error.
      */
-    public static Object rollback(BObject session) {
-        Session nativeSession = (Session) session.getNativeData(NATIVE_SESSION);
+    public static Object rollback(Environment env, BObject session) {
+        return rollback(env, (Session) session.getNativeData(NATIVE_SESSION), JmsSessionObserver.of(session));
+    }
+
+    /**
+     * Rolls back a session's transaction and records what it settled.
+     *
+     * @param env Ballerina runtime environment
+     * @param nativeSession JMS session
+     * @param observer observer of the session
+     * @return A Ballerina `jms:Error` if the rollback fails
+     */
+    public static Object rollback(Environment env, Session nativeSession, JmsSessionObserver observer) {
+        ObserverContext observerContext = JmsTracingUtil.startSessionCall(env, observer);
         try {
             nativeSession.rollback();
+            JmsTracingUtil.traceSettlement(observerContext, JmsTracingUtil.rollbackOutcome(),
+                    observer.rolledBack(null), true);
         } catch (JMSException exception) {
+            observer.rolledBack(exception);
             return createError(JMS_ERROR,
                     String.format("Error while rolling back the JMS transaction: %s", exception.getMessage()),
                     exception);
@@ -160,13 +207,19 @@ public class JmsSession {
      * @return {@link javax.jms.Message} or Ballerina `jms:Error` iif the JMS provider fails to close the session due
      * to some internal error.
      */
-    public static Object close(BObject session) {
+    public static Object close(Environment env, BObject session) {
         Session nativeSession = (Session) session.getNativeData(NATIVE_SESSION);
+        JmsSessionObserver observer = JmsSessionObserver.of(session);
+        JmsTracingUtil.startSessionCall(env, observer);
         try {
             nativeSession.close();
         } catch (JMSException exception) {
+            observer.connection().failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error while closing the JMS session: %s", exception.getMessage()), exception);
+        } finally {
+            // A session that failed to close is not used again either, so its unsettled messages are released
+            observer.closed();
         }
         return null;
     }

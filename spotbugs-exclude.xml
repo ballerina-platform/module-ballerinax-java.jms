@@ -24,4 +24,14 @@
         <Class name="io.ballerina.stdlib.java.jms.listener.ListenerImpl"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
+    <!-- The exception listener keeps the Ballerina connection to reach its observer -->
+    <Match>
+        <Class name="io.ballerina.stdlib.java.jms.LoggingExceptionListener"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <!-- A session's observer hands out its connection's observer, which they share by design -->
+    <Match>
+        <Class name="io.ballerina.stdlib.java.jms.observability.JmsSessionObserver"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
 </FindBugsFilter>

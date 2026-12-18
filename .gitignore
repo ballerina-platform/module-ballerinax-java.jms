@@ -47,3 +47,4 @@ bin
 velocity.log*
 *Ballerina.lock
 examples/**/Dependencies.toml
+examples/**/generated
