@@ -29,6 +29,7 @@ dependencies {
     implementation group: 'org.ballerinalang', name: 'ballerina-runtime', version: "${ballerinaLangVersion}"
     implementation group: 'org.slf4j', name: 'slf4j-api', version: "${slf4jVersion}"
     implementation group: 'javax.jms', name: 'javax.jms-api', version: "${javaxJmsVersion}"
+    // Needed to compile BSpan.addLink calls: one of its overloads takes io.opentelemetry.api.common.Attributes.
     // Provided by the Ballerina runtime at run time
     compileOnly group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
 

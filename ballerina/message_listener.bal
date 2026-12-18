@@ -34,6 +34,7 @@ public type MessageListenerConfigurations record {|
 
 # Represents a JMS consumer listener.
 public isolated class Listener {
+    private final Connection connection;
     private final MessageConsumer consumer;
 
     # Creates a new `jms:Listener`.
@@ -56,6 +57,7 @@ public isolated class Listener {
     # + return - The relevant JMS consumer or a `jms:Error` if there is any error
     public isolated function init(*MessageListenerConfigurations listenerConfig) returns Error? {
         Connection connection = check new (listenerConfig.connectionConfig);
+        self.connection = connection;
         markAsListener(connection);
         Session session = check connection->createSession(listenerConfig.acknowledgementMode);
         self.consumer = check new(session, listenerConfig.consumerOptions);
@@ -98,7 +100,7 @@ public isolated class Listener {
     #
     # + return - A `jms:Error` if there is an error or else `()`
     public isolated function gracefulStop() returns Error? {
-        return self.consumer->close();
+        return self.stop();
     }
 
     # Stops the JMS listener immediately.
@@ -108,7 +110,15 @@ public isolated class Listener {
     #
     # + return - A `jms:Error` if there is an error or else `()`
     public isolated function immediateStop() returns Error? {
-        return self.consumer->close();
+        return self.stop();
+    }
+
+    // Closes the consumer, then the connection the listener created, which also closes its session. The connection
+    // is closed even when closing the consumer fails, and the first error is returned
+    isolated function stop() returns Error? {
+        Error? consumerClosed = self.consumer->close();
+        Error? connectionClosed = self.connection->close();
+        return consumerClosed is Error ? consumerClosed : connectionClosed;
     }
 }
 

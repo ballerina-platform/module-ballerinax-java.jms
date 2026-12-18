@@ -235,7 +235,9 @@ public final class JmsTracingUtil {
     private static void traceSettlement(ObserverContext context, String outcome, String reason,
                                         JmsSessionObserver.Settlement settled, boolean transaction) {
         BSpan span = spanOf(context);
-        if (span == null || settled == null) {
+        // An acknowledge that found nothing to settle settled nothing. A commit or rollback ends the transaction
+        // even when it is empty, so it is still tagged
+        if (span == null || settled == null || (!transaction && settled.count() == 0)) {
             return;
         }
         try {

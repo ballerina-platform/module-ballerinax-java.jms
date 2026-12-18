@@ -262,12 +262,14 @@ public class JmsConnection {
         observer.tagRuntimeCall(env, JmsObservabilityConstants.NONE);
         try {
             nativeConnection.close();
-            observer.closed();
         } catch (JMSException exception) {
-            observer.failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error occurred while closing the connection: %s", exception.getMessage()),
                     exception);
+        } finally {
+            // A connection that failed to close is not used again either, so its link and its sessions' unsettled
+            // messages are released whatever the provider reported
+            observer.closed();
         }
         return null;
     }

@@ -26,6 +26,9 @@ const OBS_TX_QUEUE = "obs-tx-queue";
 const OBS_LISTENER_QUEUE = "obs-listener-queue";
 const OBS_BINDING_QUEUE = "obs-binding-queue";
 const OBS_TRACED_QUEUE = "obs-traced-queue";
+const OBS_HANDLER_ERROR_QUEUE = "obs-handler-error-queue";
+const OBS_STOP_QUEUE = "obs-stop-queue";
+const OBS_EMPTY_ACK_QUEUE = "obs-empty-ack-queue";
 
 const BROKER_URL = "tcp://localhost:61616";
 const ACTIVEMQ_ICF = "org.apache.activemq.jndi.ActiveMQInitialContextFactory";
@@ -40,6 +43,8 @@ final Connection obsConnection = check new (initialContextFactory = ACTIVEMQ_ICF
 isolated int obsListenerReceived = 0;
 isolated int obsBindingHandlerCalls = 0;
 isolated int obsTracedReceived = 0;
+isolated int obsHandlerErrorCalls = 0;
+isolated int obsStopReceived = 0;
 
 // Declared with a name, so the mock tracer keeps its handler spans under a known service name
 listener Listener obsTracedListener = new (
@@ -65,7 +70,7 @@ function beforeObservabilityTests() returns error? {
     Session session = check obsConnection->createSession(AUTO_ACKNOWLEDGE);
     // Drained before the listener tests attach their listeners to them
     foreach string queue in [OBS_AUTO_QUEUE, OBS_CLIENT_ACK_QUEUE, OBS_TX_QUEUE, OBS_LISTENER_QUEUE,
-            OBS_BINDING_QUEUE] {
+            OBS_BINDING_QUEUE, OBS_HANDLER_ERROR_QUEUE, OBS_STOP_QUEUE, OBS_EMPTY_ACK_QUEUE] {
         MessageConsumer consumer = check session.createConsumer(destination = {'type: QUEUE, name: queue});
         Message? leftover = check consumer->receive(200);
         while leftover is Message {
@@ -409,6 +414,131 @@ function testSettlementSpans() {
     test:assertTrue(spans.some(span => span.operationName.endsWith("Session:rollback")
             && span.tags["destination.template"] == OBS_TX_QUEUE && span.tags["event.outcome"] == "rolled_back"
             && span.tags["event.batch_size"] == "1"), "No rollback span with the transaction's receive");
+}
+
+@test:Config {
+    groups: ["observability"]
+}
+function testListenerHandlerErrorsInAutoAcknowledge() returns error? {
+    Listener obsListener = check new (
+        connectionConfig = {initialContextFactory: ACTIVEMQ_ICF, providerUrl: BROKER_URL},
+        consumerOptions = {destination: {'type: QUEUE, name: OBS_HANDLER_ERROR_QUEUE}}
+    );
+    check obsListener.attach(service object {
+        remote function onMessage(Message message) returns error? {
+            lock {
+                obsHandlerErrorCalls += 1;
+            }
+            if message is TextMessage && message.content == "panic" {
+                panic error("The handler panicked");
+            }
+            return error("The handler failed");
+        }
+    });
+    map<string> queue = {"destination.template": OBS_HANDLER_ERROR_QUEUE, "type": "listener"};
+    float received = eventTotal(queue, {"event.stage": "received", "event.outcome": "success"});
+    float accepted = eventTotal(queue, {"event.stage": "settled", "event.outcome": "accepted"});
+
+    Session session = check obsConnection->createSession(AUTO_ACKNOWLEDGE);
+    MessageProducer producer = check session.createProducer({'type: QUEUE, name: OBS_HANDLER_ERROR_QUEUE});
+    check producer->send(<TextMessage>{content: "error"});
+    check producer->send(<TextMessage>{content: "panic"});
+    test:assertTrue(waitUntil(isolated function() returns boolean {
+        lock {
+            return obsHandlerErrorCalls >= 2;
+        }
+    }), "The handler did not run for both messages");
+
+    // The provider settled both on delivery, so the handler's error or panic does not change their outcome
+    test:assertEquals(eventTotal(queue, {"event.stage": "received", "event.outcome": "success"}) - received, 2.0);
+    test:assertEquals(eventTotal(queue, {"event.stage": "settled", "event.outcome": "accepted"}) - accepted, 2.0);
+
+    check producer->close();
+    check session->close();
+    check obsListener.gracefulStop();
+}
+
+@test:Config {
+    groups: ["observability"]
+}
+function testListenerStopReleasesItsLinkAndMessages() returns error? {
+    map<string> link = {"type": "listener", "link.kind": "connection"};
+    map<string> inflight = {"destination.template": OBS_STOP_QUEUE, "inprogress.kind": "inflight"};
+    map<string> queue = {"destination.template": OBS_STOP_QUEUE, "type": "listener"};
+    float links = metricSum("event_links_active", link);
+    float inflightBefore = metricSum("event_inprogress", inflight);
+    float released = eventTotal(queue, {"event.stage": "settled", "event.outcome": "released"});
+
+    Listener obsListener = check new (
+        connectionConfig = {initialContextFactory: ACTIVEMQ_ICF, providerUrl: BROKER_URL},
+        acknowledgementMode = CLIENT_ACKNOWLEDGE,
+        consumerOptions = {destination: {'type: QUEUE, name: OBS_STOP_QUEUE}}
+    );
+    // Never acknowledges, so the messages stay in flight until the listener stops
+    check obsListener.attach(service object {
+        remote function onMessage(Message message) returns error? {
+            lock {
+                obsStopReceived += 1;
+            }
+        }
+    });
+    test:assertEquals(metricSum("event_links_active", link) - links, 1.0);
+
+    Session session = check obsConnection->createSession(AUTO_ACKNOWLEDGE);
+    MessageProducer producer = check session.createProducer({'type: QUEUE, name: OBS_STOP_QUEUE});
+    check producer->send(<TextMessage>{content: "held 1"});
+    check producer->send(<TextMessage>{content: "held 2"});
+    test:assertTrue(waitUntil(isolated function() returns boolean {
+        lock {
+            return obsStopReceived >= 2;
+        }
+    }), "The listener did not get both messages");
+    test:assertEquals(metricSum("event_inprogress", inflight) - inflightBefore, 2.0);
+
+    check obsListener.gracefulStop();
+    test:assertEquals(metricSum("event_links_active", link), links, "The listener's link is still up after stop");
+    test:assertEquals(metricSum("event_inprogress", inflight), inflightBefore,
+            "The listener's messages are still in flight after stop");
+    test:assertEquals(eventTotal(queue, {"event.stage": "settled", "event.outcome": "released"}) - released, 2.0);
+
+    check producer->close();
+    check session->close();
+}
+
+@test:Config {
+    groups: ["observability", "observability-spans"]
+}
+function testFailedCommitAndEmptyAcknowledgeSpans() returns error? {
+    // A commit on a session that is not transacted fails, and there is no transaction to report as rolled back
+    Session clientAck = check obsConnection->createSession(CLIENT_ACKNOWLEDGE);
+    Error? committed = clientAck->'commit();
+    test:assertTrue(committed is Error, "A commit on a session that is not transacted succeeded");
+
+    // A second acknowledge finds nothing left to settle
+    MessageProducer producer = check clientAck.createProducer({'type: QUEUE, name: OBS_EMPTY_ACK_QUEUE});
+    MessageConsumer consumer = check clientAck.createConsumer(
+            destination = {'type: QUEUE, name: OBS_EMPTY_ACK_QUEUE});
+    check producer->send(<TextMessage>{content: "acknowledged twice"});
+    Message? message = check consumer->receive(5000);
+    if message !is Message {
+        test:assertFail("No message to acknowledge");
+    }
+    check consumer->acknowledge(message);
+    check consumer->acknowledge(message);
+    check producer->close();
+    check consumer->close();
+    check clientAck->close();
+
+    mockextension:Span[] spans = finishedSpans();
+    test:assertFalse(spans.some(span => span.operationName.endsWith("Session:commit")
+            && span.tags["event.outcome"] == "rolled_back" && span.tags["destination.template"] == "none"),
+            "A failed commit without a transaction is reported as a rollback");
+    test:assertEquals(spans.filter(span => span.operationName.endsWith("MessageConsumer:acknowledge")
+            && span.tags["destination.template"] == OBS_EMPTY_ACK_QUEUE
+            && span.tags["event.stage"] == "settled").length(), 1, "The acknowledge settling the message");
+    test:assertFalse(spans.some(span => span.operationName.endsWith("MessageConsumer:acknowledge")
+            && span.tags["destination.template"] == "none" && span.tags.hasKey("event.stage")),
+            "An acknowledge that settled nothing is tagged as a settlement");
 }
 
 isolated function eventTotal(map<string> filter, map<string> moreTags = {}) returns float =>

@@ -213,11 +213,13 @@ public class JmsSession {
         JmsTracingUtil.startSessionCall(env, observer);
         try {
             nativeSession.close();
-            observer.closed();
         } catch (JMSException exception) {
             observer.connection().failed(exception);
             return createError(JMS_ERROR,
                     String.format("Error while closing the JMS session: %s", exception.getMessage()), exception);
+        } finally {
+            // A session that failed to close is not used again either, so its unsettled messages are released
+            observer.closed();
         }
         return null;
     }
